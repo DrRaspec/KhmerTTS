@@ -62,8 +62,22 @@ def parse_script(text):
 AUTO_PARAGRAPH_PAUSE = 0.5
 
 
+# Khmer questions often end in ។ rather than ?, so match the question words.
+# Bare អ្វី/ណា/ទេ/នរណា are left out: they also appear in negative statements.
+KHMER_QUESTION_ANYWHERE = (
+    "ហេតុអ្វី", "ហេតុដូចម្តេច", "ហេតុដូចម្ដេច", "ម៉េច", "ម្តេច", "ម្ដេច",
+    "ប៉ុន្មាន", "ពេលណា", "ឯណា", "កន្លែងណា", "អ្នកណា", "យ៉ាងណាដែរ", "យ៉ាងម៉េច",
+)
+KHMER_QUESTION_ENDINGS = ("ឬទេ", "ឬអត់", "ឬនៅ", "ដែរឬទេ", "ដែរទេ")
+
+
 def sentence_tone(sentence):
-    if sentence.endswith("?") or sentence.startswith("តើ"):
+    plain = sentence.rstrip("។៕!?. ")
+    if (
+        sentence.endswith("?") or sentence.startswith("តើ")
+        or any(word in sentence for word in KHMER_QUESTION_ANYWHERE)
+        or plain.endswith(KHMER_QUESTION_ENDINGS)
+    ):
         return "curious"
     if sentence.endswith("!"):
         return "excited"

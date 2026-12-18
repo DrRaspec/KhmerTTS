@@ -17,7 +17,8 @@ import torch
 
 from .config import HARDWARE, RUNTIME_DEVICE, STEP_RECOMMENDATION, ESTIMATES, OUTPUT_DIR
 from .generation_estimates import estimate_value
-from .script_controls import parse_script
+from .thermal import DEFAULT_HEAT_LIMIT, heat_label, heat_level, too_hot
+from .script_controls import auto_tone, parse_script
 from .speech_models import (
     FULL_MODEL, VOX_MODELS, VOX_CHUNK_CHARS, GenerationCancelled,
     SpeechModelManager, generation_executor, model_language, split_vox_text,
@@ -177,9 +178,15 @@ def preview_estimate(text, voice, style, custom_style, reference, steps, model_k
     return f"Estimate: **{estimate_value(ESTIMATES.estimate(key, count))}**"
 
 
+HOT_MESSAGE = (
+    "**Stopped: your computer is too hot ({level}).** No audio was saved. "
+    "Let it cool down for a few minutes, then try again. You can change this in **Settings → Heat protection**."
+)
+
+
 def generate_audio(
     text, selected_voice, selected_style, custom_style, temporary_reference,
-    cfg_value, inference_steps, model_key=FULL_MODEL,
+    cfg_value, inference_steps, model_key=FULL_MODEL, heat_limit=DEFAULT_HEAT_LIMIT,
     request: gr.Request = None, progress=gr.Progress(),
 ):
     if not text or not text.strip():
@@ -187,7 +194,16 @@ def generate_audio(
     text = text.strip()
     if len(text) > 4000:
         raise gr.Error("Please keep the script below 4000 characters.")
+    level = heat_level()
+    if too_hot(heat_limit, level):
+        yield None, None, HOT_MESSAGE.format(level=heat_label(level))
+        return
     owner = request.session_hash if request else "local"
+    heat_stop = {}
+
+    def stopped_message(default="**Generation cancelled.** No audio was saved."):
+        return HOT_MESSAGE.format(level=heat_stop["level"]) if heat_stop else default
+
     try:
         task = MODEL_MANAGER.begin(owner, model_key)
     except (RuntimeError, ValueError) as error:
@@ -202,6 +218,9 @@ def generate_audio(
         options = {}
         lock_voice = False
         continuation = False
+        if model_key in VOX_MODELS:
+            # Plain scripts get tone and pauses from punctuation automatically.
+            text, _ = auto_tone(text)
         controlled = "[" in text or "]" in text
         plan = None
         if controlled:
@@ -282,6 +301,12 @@ def generate_audio(
                 while True:
                     elapsed = time.perf_counter() - started
                     minutes, seconds = divmod(int(elapsed), 60)
+                    level = heat_level()
+                    if not task.cancelled.is_set() and too_hot(heat_limit, level):
+                        # Stops at the next computation checkpoint, like the Stop button.
+                        heat_stop["level"] = heat_label(level)
+                        task.cancelled.set()
+                        print(f"Heat protection: stopping generation ({heat_stop['level']})")
                     stopping = task.cancelled.is_set()
                     phase = "Stopping" if stopping else task.phase.replace("your audio", "audio")
                     inference_elapsed = (
@@ -295,6 +320,7 @@ def generate_audio(
                     yield None, None, (
                         f"**{phase}**\n\n"
                         f"Elapsed **{minutes:02d}:{seconds:02d}** · Remaining **{timing}**"
+                        f" · Heat **{heat_label(level)}**"
                     )
                     try:
                         wav, sample_rate, inference_seconds = future.result(timeout=1)
@@ -306,12 +332,14 @@ def generate_audio(
             task.check()
         except GenerationCancelled:
             progress(None, desc="Cancelled")
-            yield None, None, "**Generation cancelled.** No audio was saved. You can switch models or try again."
+            yield None, None, stopped_message(
+                "**Generation cancelled.** No audio was saved. You can switch models or try again."
+            )
             return
         except Exception as error:
             print(f"Generation error: {error}")
             if task.cancelled.is_set():
-                yield None, None, "**Generation cancelled.** No audio was saved."
+                yield None, None, stopped_message()
                 return
             yield None, None, (
                 "**We couldn’t finish this audio.** Check the terminal for details. "
@@ -326,7 +354,7 @@ def generate_audio(
         yield None, None, "**Saving your audio…** Preparing the player and WAV download."
         # Cancellation after inference still discards the result before saving.
         if task.cancelled.is_set():
-            yield None, None, "**Generation cancelled.** No audio was saved."
+            yield None, None, stopped_message()
             return
         filename = safe_filename(selected_voice if full else f"mms_{model_language(model_key).lower()}")
         output_path = OUTPUT_DIR / f"{filename}_{uuid4().hex[:8]}.wav"
@@ -340,7 +368,7 @@ def generate_audio(
             MODEL_MANAGER.commit(task)
         except GenerationCancelled:
             output_path.unlink(missing_ok=True)
-            yield None, None, "**Generation cancelled.** No audio was saved."
+            yield None, None, stopped_message()
             return
         print(
             f"Audio ready | Duration: {audio_seconds:.1f}s | "
@@ -366,12 +394,12 @@ def generate_audio(
 
 def generate_named_take(
     text, selected_voice, selected_style, custom_style, temporary_reference,
-    cfg_value, inference_steps, model_key=FULL_MODEL,
+    cfg_value, inference_steps, model_key=FULL_MODEL, heat_limit=DEFAULT_HEAT_LIMIT,
     request: gr.Request = None, progress=gr.Progress(),
 ):
     for audio, download, status in generate_audio(
         text, selected_voice, selected_style, custom_style, temporary_reference,
-        cfg_value, inference_steps, model_key, request, progress,
+        cfg_value, inference_steps, model_key, heat_limit, request, progress,
     ):
         take = {"path": audio, "language": model_language(model_key)} if audio else None
         # One plain section is spoken verbatim, so its text can be saved as the

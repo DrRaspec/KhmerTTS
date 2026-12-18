@@ -319,6 +319,33 @@ class StudioTests(unittest.TestCase):
         Path(self.studio["VOICES"]["Gone"]["reference"]).unlink()
         self.assertNotIn("Gone", self.studio["voices_for_model"](self.studio["FULL_MODEL"]))
 
+    def test_hot_computer_refuses_to_start_without_loading_model(self):
+        generation = importlib.import_module("studio.generation")
+        calls = []
+        self.model.generate = lambda **kwargs: calls.append(kwargs) or np.zeros(1600)
+        with patch.object(generation, "heat_level", return_value="hot"):
+            updates = list(self.studio["generate_audio"](*self.args))
+        self.assertIn("too hot", updates[-1][2])
+        self.assertEqual(calls, [])
+        self.assertIsNone(self.studio["MODEL_MANAGER"].active_task)
+        with patch.object(generation, "heat_level", return_value="hot"):
+            updates = list(self.studio["generate_audio"](*self.args, self.studio["FULL_MODEL"], "Off"))
+        self.assertTrue(Path(updates[-1][0]).exists())
+
+    def test_heat_during_long_script_stops_without_saving(self):
+        generation = importlib.import_module("studio.generation")
+        levels = iter(["normal", "normal"] + ["critical"] * 100)
+        def generate(**kwargs):
+            time.sleep(1.2)  # Let the progress loop check heat between sections.
+            return np.zeros(1600, dtype=np.float32)
+        self.model.generate = generate
+        with patch.object(generation, "heat_level", side_effect=lambda: next(levels)):
+            updates = list(self.studio["generate_audio"]("សូមស្រឡាញ់ខ្ញុំវិញផង។\n" * 20, *self.args[1:]))
+        self.assertIn("too hot (Critical)", updates[-1][2])
+        self.assertIsNone(updates[-1][0])
+        self.assertEqual(list(Path("outputs").glob("*.wav")), [])
+        self.assertIsNone(self.studio["MODEL_MANAGER"].active_task)
+
     def test_generated_voice_retains_original_language_after_model_switch(self):
         take = list(self.studio["generate_named_take"](*self.args))[-1][3]
         self.studio["save_generated_voice"]("Sophea", take, self.studio["ENGLISH_MODEL"])

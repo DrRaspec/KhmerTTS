@@ -11,6 +11,7 @@ DEFAULT_MODEL = ENGLISH_MODEL
 from .generation import (
     cancel_generation, generate_named_take, model_description, preview_estimate, switch_model,
 )
+from .thermal import DEFAULT_HEAT_LIMIT, HEAT_LIMITS, heat_label
 from .script_controls import AUTO_PARAGRAPH_PAUSE, PITCHES, TONES, auto_tone
 from .history import COLUMNS, clear_takes, delete_take, history_rows, history_summary, take_path
 from .voices import (
@@ -295,7 +296,7 @@ Click **Auto tone** under the script to add markers from punctuation:
 
 | In your script | Auto tone adds |
 | --- | --- |
-| Ends with `?`, or Khmer sentence starting with `តើ` | `[tone=curious]` |
+| Ends with `?`, starts with `តើ`, has a Khmer question word (`ហេតុអ្វី`, `ម៉េច`, `ប៉ុន្មាន`, `ពេលណា`, `ឯណា`, `កន្លែងណា`, `អ្នកណា`), or ends with `ឬទេ` / `ឬអត់` | `[tone=curious]` |
 | Ends with `!` | `[tone=excited]` |
 | Normal sentence after those | `[reset]` |
 | Blank line between paragraphs | `[pause={AUTO_PARAGRAPH_PAUSE}]` |
@@ -311,6 +312,16 @@ GUIDE_TIPS = """## Tips for good results
 - **Test first:** generate one or two lines before a long script.
 - Tone and pitch are guidance for the model, so results vary between takes.
 """
+
+
+def heat_status_text():
+    label = heat_label()
+    if label == "Not available":
+        return "This computer does not report its heat level, so generation is never stopped for heat."
+    return (
+        f"Current heat: **{label}**. Generation stops safely when the computer reaches the "
+        "level above, and won't start until it cools down. No audio is saved from a stopped take."
+    )
 
 
 def apply_auto_tone(text):
@@ -373,8 +384,9 @@ def build_app():
                                 with gr.Row(elem_id="script-tools"):
                                     auto_tone_button = gr.Button("✨ Auto tone", size="sm", scale=0, min_width=120)
                                     gr.Markdown(
-                                        "Adds curious tone to questions, excited tone to `!`, and pauses "
-                                        "between paragraphs. Edit the markers freely.",
+                                        "Applied automatically when you generate: curious tone for questions, excited "
+                                        "tone for `!`, and pauses between paragraphs. Use this button to preview "
+                                        "and edit the markers; any marker you write turns automatic off.",
                                         elem_classes="section-intro",
                                     )
                                 with gr.Accordion("Voice options", open=False):
@@ -502,6 +514,13 @@ def build_app():
                                 model_info = gr.Markdown(model_description(DEFAULT_MODEL), elem_classes="section-intro")
                                 switch_model_button = gr.Button("Apply model", variant="secondary")
                                 gr.Markdown(f"Device: **{HARDWARE['accelerator']}**", elem_id="runtime-card")
+                                gr.HTML('<div class="card-divider"></div>')
+                                gr.Markdown("## Heat protection")
+                                heat_limit = gr.Dropdown(
+                                    choices=list(HEAT_LIMITS), value=DEFAULT_HEAT_LIMIT, show_label=False,
+                                    filterable=False,
+                                )
+                                heat_status = gr.Markdown(heat_status_text(), elem_classes="section-intro")
                             with gr.Column(scale=1, min_width=300, elem_classes="studio-card"):
                                 gr.Markdown("## Generation")
                                 inference_steps = gr.Slider(
@@ -532,6 +551,7 @@ def build_app():
                 outputs=[studio_tabs, title, *nav_buttons], queue=False,
             )
 
+        nav_buttons[list(PAGES).index("settings")].click(fn=heat_status_text, outputs=heat_status, queue=False)
         history_outputs = [history_table, overview]
         app.load(fn=refresh_history, inputs=active_model, outputs=history_outputs, queue=False)
         nav_buttons[list(PAGES).index("history")].click(
@@ -652,6 +672,7 @@ def build_app():
                 cfg_value,
                 inference_steps,
                 active_model,
+                heat_limit,
             ],
             outputs=[
                 audio_output,

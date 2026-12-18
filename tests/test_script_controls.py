@@ -23,6 +23,13 @@ class ScriptControlTests(unittest.TestCase):
         self.assertEqual(plan[0]["direction"], "")
         self.assertIn(0.5, plan)
 
+    def test_auto_tone_detects_khmer_questions_without_question_mark(self):
+        for question in ("ហេតុអ្វីអ្នកមកយឺត។", "អ្នកទៅណាម៉េច។", "ថ្លៃប៉ុន្មាន។", "អ្នកមកឬទេ។", "អ្នកញ៉ាំបាយហើយឬអត់។"):
+            script, _ = auto_tone(question)
+            self.assertTrue(script.startswith("[tone=curious]"), question)
+        for statement in ("ខ្ញុំមិនដឹងអ្វីទេ។", "គ្មាននរណាមកទេ។"):
+            self.assertEqual(auto_tone(statement), (statement, 0))
+
     def test_auto_tone_leaves_plain_and_marked_scripts_alone(self):
         self.assertEqual(auto_tone("សួស្ដី។ Hello."), ("សួស្ដី។ Hello.", 0))
         marked = "[tone=warm]សួស្ដី?"
