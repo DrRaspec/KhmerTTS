@@ -1,6 +1,6 @@
 import unittest
 
-from studio.script_controls import parse_script
+from studio.script_controls import auto_tone, parse_script
 
 
 class ScriptControlTests(unittest.TestCase):
@@ -11,6 +11,23 @@ class ScriptControlTests(unittest.TestCase):
         self.assertEqual(plan[1], 0.7)
         self.assertEqual(plan[-1]["direction"], "")
         self.assertTrue(all("[" not in item["text"] for item in plan if isinstance(item, dict)))
+
+    def test_auto_tone_marks_questions_exclamations_and_paragraphs(self):
+        script, changes = auto_tone("សួស្ដី។ តើអ្នកសុខសប្បាយទេ? ល្អណាស់!\n\nHello. Ready?")
+        self.assertEqual(script, (
+            "សួស្ដី។ [tone=curious] តើអ្នកសុខសប្បាយទេ? [tone=excited] ល្អណាស់! [pause=0.5]\n\n"
+            "[reset] Hello. [tone=curious] Ready?"
+        ))
+        self.assertEqual(changes, 5)
+        plan = parse_script(script)
+        self.assertEqual(plan[0]["direction"], "")
+        self.assertIn(0.5, plan)
+
+    def test_auto_tone_leaves_plain_and_marked_scripts_alone(self):
+        self.assertEqual(auto_tone("សួស្ដី។ Hello."), ("សួស្ដី។ Hello.", 0))
+        marked = "[tone=warm]សួស្ដី?"
+        self.assertEqual(auto_tone(marked), (marked, 0))
+        self.assertEqual(auto_tone(""), ("", 0))
 
     def test_invalid_controls_and_excess_silence_are_rejected(self):
         for script in ("Hi [happy]", "Hi [tone=unknown]", "Hi [pause=nan]", "Hi [pause=6]",

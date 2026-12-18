@@ -2,7 +2,7 @@
 
 import re
 
-from .speech_models import split_vox_text
+from .speech_models import split_sentences, split_vox_text
 
 
 TONES = {
@@ -57,3 +57,55 @@ def parse_script(text):
     if len(result) > 100:
         raise ValueError("Use fewer script controls (at most 100 sections and pauses).")
     return result
+
+
+AUTO_PARAGRAPH_PAUSE = 0.5
+
+
+def sentence_tone(sentence):
+    if sentence.endswith("?") or sentence.startswith("តើ"):
+        return "curious"
+    if sentence.endswith("!"):
+        return "excited"
+    return ""
+
+
+def auto_tone(text):
+    """Add tone and pause markers from punctuation; return (script, changes).
+
+    Plain sentences get no marker, so saved voices with a transcript keep their
+    recording's delivery unless the script has questions or exclamations.
+    Scripts that already contain markers are returned unchanged.
+    """
+    text = (text or "").strip()
+    if not text or "[" in text or "]" in text:
+        return text, 0
+    current, changes, pause_total, paragraphs = "", 0, 0.0, []
+    for paragraph in re.split(r"\n\s*\n", text):
+        lines = []
+        for line in paragraph.strip().splitlines():
+            pieces = []
+            for sentence in split_sentences(line):
+                sentence = sentence.strip()
+                if not sentence:
+                    continue
+                tone = sentence_tone(sentence)
+                if tone != current:
+                    pieces.append(f"[tone={tone}]" if tone else "[reset]")
+                    current = tone
+                    changes += 1
+                pieces.append(sentence)
+            lines.append(" ".join(pieces))
+        paragraphs.append("\n".join(lines))
+    result = paragraphs[0]
+    for paragraph in paragraphs[1:]:
+        if pause_total + AUTO_PARAGRAPH_PAUSE <= 30:
+            result += f" [pause={AUTO_PARAGRAPH_PAUSE}]"
+            pause_total += AUTO_PARAGRAPH_PAUSE
+            changes += 1
+        result += "\n\n" + paragraph
+    try:
+        parse_script(result)
+    except ValueError:
+        return text, 0  # Too many sections for one script; keep it as written.
+    return result, changes

@@ -11,6 +11,7 @@ DEFAULT_MODEL = ENGLISH_MODEL
 from .generation import (
     cancel_generation, generate_named_take, model_description, preview_estimate, switch_model,
 )
+from .script_controls import AUTO_PARAGRAPH_PAUSE, PITCHES, TONES, auto_tone
 from .history import COLUMNS, clear_takes, delete_take, history_rows, history_summary, take_path
 from .voices import (
     SCRIPT_SAMPLES, VOICES, add_permanent_voice, save_generated_voice, styles_for_model, voices_for_model,
@@ -148,6 +149,13 @@ footer { display: none !important; }
 #history-table td, #history-table th { font-size: 13px; }
 #history-table, #history-table * { font-family: var(--font) !important; }
 #history-table tbody tr { cursor: pointer; }
+#script-tools { align-items: center; gap: 12px; }
+.guide-card table { font-size: 13px; width: 100%; }
+.guide-card td, .guide-card th { padding: 8px 10px !important; vertical-align: top; }
+.guide-card h2 { margin-top: 4px !important; }
+.guide-card pre, .guide-card pre code { white-space: pre-wrap !important; word-break: break-word; }
+.guide-card p { font-size: 13px; color: var(--body-text-color-subdued); }
+#script-tools .section-intro p { margin: 0; }
 
 @media (max-width: 900px) {
     #studio-shell { flex-wrap: wrap; }
@@ -164,6 +172,7 @@ footer { display: none !important; }
 PAGES = {
     "create": ("Create", "Write a script, pick a voice, and generate audio."),
     "voices": ("Voices", "Save a speaker once and reuse it in every script."),
+    "guide": ("Guide", "How tones, pitch, pauses, and Auto tone shape your audio."),
     "history": ("History", "Listen to, download, or delete your generated takes."),
     "settings": ("Settings", "Speech model and generation quality."),
 }
@@ -234,6 +243,87 @@ def confirm_clear_history(model_key):
     )
 
 
+TONE_USES = {
+    "natural": "Everyday narration, explanations",
+    "curious": "Questions, wondering, \"did you know…\"",
+    "warm": "Kind words, comfort, thanks, love",
+    "serious": "Warnings, important facts, news",
+    "excited": "Good news, surprises, jokes",
+}
+PITCH_USES = {
+    "natural": "Default speaking pitch",
+    "low": "Calm, confident, dramatic moments",
+    "high": "Light, cheerful, playful lines",
+}
+
+
+def guide_tones():
+    rows = "\n".join(
+        f"| `[tone={key}]` | {TONE_USES[key]} | {description} |" for key, description in TONES.items()
+    )
+    pitch_rows = "\n".join(
+        f"| `[pitch={key}]` | {PITCH_USES[key]} | {description} |" for key, description in PITCHES.items()
+    )
+    return (
+        "## Tones\n"
+        "Put a tone marker before the words it should affect. It lasts until another tone or `[reset]`.\n\n"
+        "| Marker | Use it for | What the model is asked to do |\n| --- | --- | --- |\n" + rows +
+        "\n\n## Pitch\n"
+        "Pitch combines with tone, e.g. `[tone=warm][pitch=low]`.\n\n"
+        "| Marker | Use it for | What the model is asked to do |\n| --- | --- | --- |\n" + pitch_rows
+    )
+
+
+GUIDE_CONTROLS = """## Pauses and reset
+| Marker | Effect |
+| --- | --- |
+| `[pause=0.7]` | Inserts exactly 0.7 s of silence. 0–5 s each, 30 s per script. |
+| `[reset]` | Removes tone and pitch; back to the Style you selected. |
+
+Markers are never spoken. They need a **VoxCPM2** model (not MMS).
+
+## Example
+```text
+[tone=curious]តើអ្នកដឹងទេ? [pause=0.7]
+[tone=warm][pitch=low]មនុស្សម្នាក់ៗ មានរបៀបគិតខុសៗគ្នា។ [reset]
+[tone=excited]Guess what? We did it!
+```
+"""
+
+GUIDE_AUTO = f"""## ✨ Auto tone
+Click **Auto tone** under the script to add markers from punctuation:
+
+| In your script | Auto tone adds |
+| --- | --- |
+| Ends with `?`, or Khmer sentence starting with `តើ` | `[tone=curious]` |
+| Ends with `!` | `[tone=excited]` |
+| Normal sentence after those | `[reset]` |
+| Blank line between paragraphs | `[pause={AUTO_PARAGRAPH_PAUSE}]` |
+
+Scripts that already contain markers are left as written. You can edit every marker afterwards.
+"""
+
+GUIDE_TIPS = """## Tips for good results
+- **Keep one voice:** choose a saved speaker. Voices with a transcript copy their recording's delivery.
+- **Tone markers switch transcript voices to style mode** for that script, so tones and Style apply.
+- **Punctuation matters:** `។` `.` end sentences, `?` sounds like a question, `!` adds energy.
+- **English words in Khmer:** write them as Khmer sounds, e.g. វ៉ាយហ្វាយ for Wi‑Fi.
+- **Test first:** generate one or two lines before a long script.
+- Tone and pitch are guidance for the model, so results vary between takes.
+"""
+
+
+def apply_auto_tone(text):
+    script, changes = auto_tone(text)
+    if "[" in (text or ""):
+        gr.Info("This script already has markers, so Auto tone left it as written.")
+    elif changes:
+        gr.Info(f"Added {changes} marker(s). Listen to a short test before the full script.")
+    else:
+        gr.Info("No questions, exclamations, or paragraph breaks found, so nothing changed.")
+    return script
+
+
 def build_app():
     """Build the interface without launching a server or loading a speech model."""
     with gr.Blocks(title="Voice Studio", fill_width=True) as app:
@@ -280,6 +370,13 @@ def build_app():
                                     value=SCRIPT_SAMPLES["English"],
                                     elem_id="script-box",
                                 )
+                                with gr.Row(elem_id="script-tools"):
+                                    auto_tone_button = gr.Button("✨ Auto tone", size="sm", scale=0, min_width=120)
+                                    gr.Markdown(
+                                        "Adds curious tone to questions, excited tone to `!`, and pauses "
+                                        "between paragraphs. Edit the markers freely.",
+                                        elem_classes="section-intro",
+                                    )
                                 with gr.Accordion("Voice options", open=False):
                                     custom_style = gr.Textbox(
                                         label="Extra direction", placeholder="Warm and conversational…",
@@ -292,15 +389,9 @@ def build_app():
                                     gr.Markdown("A clean 10–20s clip overrides the selected voice.", elem_classes="section-intro")
                                 with gr.Accordion("Script controls", open=False):
                                     gr.Markdown(
-                                        "**VoxCPM2 Khmer & English:** `[pause=1]` inserts 1 second of silence "
-                                        "(0–5 seconds each, 30 total). `[tone=curious]` or `[pitch=low]` "
-                                        "guides the following phrases until changed or `[reset]`.\n\n"
-                                        "Tones: `natural`, `curious`, `warm`, `serious`, `excited`. "
-                                        "Pitch: `natural`, `low`, `high`. Tone and pitch are model guidance, "
-                                        "so results vary. Markers are not spoken. Each change creates a section; "
-                                        "use a saved voice to retain the speaker.\n\n"
-                                        "Example: `[tone=curious]តើអ្នកដឹងទេ? [pause=0.7]` "
-                                        "`[tone=warm][pitch=low]មនុស្សម្នាក់ៗមានរបៀបគិតខុសៗគ្នា។ [reset]`"
+                                        "`[tone=curious]` `[tone=warm]` `[tone=serious]` `[tone=excited]` "
+                                        "`[pitch=low]` `[pitch=high]` `[pause=0.7]` `[reset]`\n\n"
+                                        "Open **Guide** in the sidebar to see what each tone expresses, with examples."
                                     )
                             with gr.Column(scale=2, min_width=300, elem_id="preview-card", elem_classes="studio-card"):
                                 gr.Markdown("## Audio preview")
@@ -354,6 +445,18 @@ def build_app():
                                 )
                                 save_voice_button = gr.Button("Save voice", variant="primary")
                                 permanent_voice_status = gr.Markdown("Saved voices appear in the Create tab.", elem_classes="section-intro")
+
+                    with gr.Tab("Guide", id="guide"):
+                        with gr.Row(equal_height=False):
+                            with gr.Column(scale=3, min_width=320, elem_classes=["studio-card", "guide-card"]):
+                                gr.Markdown(guide_tones())
+                            with gr.Column(scale=2, min_width=300, elem_classes=["studio-card", "guide-card"]):
+                                gr.Markdown(GUIDE_CONTROLS)
+                        with gr.Row(equal_height=False):
+                            with gr.Column(scale=1, min_width=300, elem_classes=["studio-card", "guide-card"]):
+                                gr.Markdown(GUIDE_AUTO)
+                            with gr.Column(scale=1, min_width=300, elem_classes=["studio-card", "guide-card"]):
+                                gr.Markdown(GUIDE_TIPS)
 
                     with gr.Tab("History", id="history"):
                         with gr.Row(equal_height=False):
@@ -452,6 +555,8 @@ def build_app():
             fn=confirm_clear_history, inputs=active_model,
             outputs=[*selection_outputs, history_status, confirm_row, clear_button, *history_outputs], queue=False,
         )
+
+        auto_tone_button.click(fn=apply_auto_tone, inputs=text_input, outputs=text_input, queue=False)
 
         quick_test_button.click(fn=lambda: 4, outputs=inference_steps, queue=False)
         recommended_button.click(
