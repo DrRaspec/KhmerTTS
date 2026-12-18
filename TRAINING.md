@@ -2,7 +2,6 @@
 
 The app runs VoxCPM2. `training/prepare_data.py` downloads a bounded pilot,
 not a full corpus, and does not start training or change the studio's voices.
-The earlier Dara and Rithy references are generated samples, not dataset speakers.
 
 ## Prepare clips
 
@@ -80,3 +79,32 @@ on those comparisons. Training separate speaker adapters requires separate runs.
 
 No adapter is integrated into the studio until one has actually been trained
 and evaluated. A saved reference voice can be used without model training.
+
+## Build the voice library from dataset speakers
+
+Each prepared speaker can become a saved studio voice with a transcript, so the
+app uses continuation mode and the speaker stays the same in every generation:
+
+```bash
+.venv/bin/python -m training.prepare_data --sources hifitts_92 hifitts_9017 --count 24
+.venv/bin/python -m training.import_voices --dry-run   # review, then run without it
+```
+
+`prepare_data` offers every Hi-Fi TTS reader (`hifitts_<reader>`, 6 female and
+4 male, gender from the paper's Table 2) and every OpenSLR 42 speaker
+(`openslr42`, `openslr42_<speaker>`). The importer picks the cleanest 7–20 s
+clip, or joins short clips with their transcripts, normalizes loudness, and
+saves `voices/<name>.wav` plus transcript, license, and attribution in
+`voices.json`. Existing names are kept unless `--replace` is given.
+
+Gender for OpenSLR 42 and DDD is estimated from median pitch because the data
+does not label it. Although the original archive is named `km_kh_male`, all 16
+OpenSLR 42 speakers measure 200–345 Hz, a typical female range; listen before
+relying on a label. No openly downloadable, speaker-labelled Khmer male
+recording was found: DDD's male speakers require a Hugging Face login and
+accepting its terms, and `seanghay/km-speech-corpus` has no speaker IDs.
+
+Credit each dataset when distributing audio made with these voices: OpenSLR 42
+(Google LLC, CC BY-SA 4.0), Hi-Fi TTS (NVIDIA, Bakhturina et al. 2021, CC BY 4.0;
+LibriVox public-domain recordings), and DDD Khmer ASR Cultural Dataset
+(Digital Divide Data, CC BY-SA 4.0; do not attempt to identify its speakers).

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import gradio as gr
 import numpy as np
+import torch  # Load native extensions before patch.dict restores sys.modules.
 
 
 class StudioTests(unittest.TestCase):
@@ -89,8 +90,9 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(received[-1], {
             "text": "(Native Khmer speaker, young Cambodian male around 20 to 25 years old, "
                     "warm natural voice, medium-low pitch, clear Khmer pronunciation, "
-                    "warm conversational tone, comfortable speaking pace, "
-                    "gentle expression and natural pauses) " + script,
+                    "relaxed conversational delivery, comfortable starting pitch, "
+                    "gentle sentence-level rises and falls, subtle emphasis on key words, "
+                    "smooth phrase endings, unhurried pace and natural pauses) " + script,
             "cfg_value": 2.0, "inference_timesteps": 10,
             "normalize": False, "retry_badcase": False,
         })
@@ -152,6 +154,68 @@ class StudioTests(unittest.TestCase):
         self.assertNotIn("Khmer", received[0]["text"])
         self.assertTrue(Path(updates[-1][0]).exists())
 
+    def test_designed_voice_locks_first_section_as_reference(self):
+        calls = []
+        def generate(**kwargs):
+            reference = kwargs.get("reference_wav_path")
+            calls.append({**kwargs, "reference_exists": bool(reference) and Path(reference).exists()})
+            return np.ones(1600, dtype=np.float32) * 0.1
+        self.model.generate = generate
+        updates = list(self.studio["generate_named_take"](
+            "A quiet evening settles over the village. " * 12,
+            "English Male - Warm", "Calm", "", None, 2, 4,
+            self.studio["ENGLISH_MODEL"],
+        ))
+        self.assertGreater(len(calls), 2)
+        self.assertNotIn("reference_wav_path", calls[0])
+        self.assertIn("Native English male", calls[0]["text"])
+        locked = calls[1]["reference_wav_path"]
+        self.assertTrue(all(call["reference_wav_path"] == locked and call["reference_exists"] for call in calls[1:]))
+        self.assertTrue(all("Native English male" not in call["text"] for call in calls[1:]))
+        self.assertFalse(Path(locked).exists())
+        self.assertTrue(Path(updates[-1][0]).exists())
+        self.assertIsNone(self.studio["MODEL_MANAGER"].active_task)
+
+    def test_script_controls_insert_exact_silence_and_keep_reference(self):
+        calls = []
+        self.model.generate = lambda **kwargs: calls.append(kwargs) or np.ones(1600) * 0.1
+        reference = Path("reference.wav")
+        self.studio["sf"].write(reference, np.ones(1600) * 0.1, 16000)
+        updates = list(self.studio["generate_audio"](
+            "[tone=curious]Hello? [pause=1][pitch=low]Welcome. [reset]Goodbye.",
+            "English Male - Warm", "Natural", "", str(reference), 2, 4,
+            self.studio["ENGLISH_MODEL"],
+        ))
+        audio, rate = self.studio["sf"].read(updates[-1][0])
+        self.assertEqual(len(audio), 3 * 1600 + rate + round(rate * 0.25))
+        self.assertTrue(np.all(audio[1600:1600 + rate] == 0))
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(call["reference_wav_path"] == str(reference) for call in calls))
+        self.assertIn("curiosity", calls[0]["text"])
+        self.assertIn("lower", calls[1]["text"])
+        self.assertNotIn("curiosity", calls[2]["text"])
+        self.assertTrue(all("[" not in call["text"] for call in calls))
+
+    def test_saved_english_speaker_reused_across_scripts_and_reload(self):
+        key = self.studio["ENGLISH_MODEL"]
+        take = list(self.studio["generate_named_take"](
+            "Imagine a quiet village at dusk.", "English Male - Warm",
+            "Calm", "", None, 2, 4, key,
+        ))[-1][3]
+        self.studio["save_generated_voice"]("Elias", take, key)
+        voices = importlib.reload(importlib.import_module("studio.voices"))
+        saved = voices.VOICES["Elias"]
+        self.assertIn("Elias", voices.voices_for_model(key))
+        calls = []
+        self.model.generate = lambda **kwargs: calls.append(kwargs) or np.ones(1600) * 0.1
+        for script in ("The village rests beside a river. " * 12, "Morning arrives with soft light. " * 12):
+            list(self.studio["generate_audio"](
+                script, "Elias", "Calm", "smooth, unhurried pace", None, 2, 4, key,
+            ))
+        self.assertGreater(len(calls), 2)
+        self.assertTrue(all(call["reference_wav_path"] == saved["reference"] for call in calls))
+        self.assertTrue(all("Native English male" not in call["text"] for call in calls))
+
     def test_english_lite_receives_plain_text_and_english_filename(self):
         received = []
         self.model.generate = lambda **kwargs: received.append(kwargs) or np.zeros(1600, dtype=np.float32)
@@ -187,6 +251,74 @@ class StudioTests(unittest.TestCase):
         self.assertGreater(len(calls), 2)
         self.assertTrue(all(call["reference_wav_path"] == saved["reference"] for call in calls))
 
+    def test_transcript_voice_uses_continuation_without_style_prefix(self):
+        source = Path("reference.wav")
+        self.studio["sf"].write(source, np.ones(1600) * 0.1, 16000)
+        self.studio["add_permanent_voice"](
+            "Sokha", "Real speaker", str(source), "Khmer", transcript=" សួស្តី។ ",
+        )
+        saved = self.studio["load_saved_voices"]()["Sokha"]
+        self.assertEqual(saved["transcript"], "សួស្តី។")
+        calls = []
+        self.model.generate = lambda **kwargs: calls.append(kwargs) or np.ones(1600) * 0.1
+        script = "ខ្ញុំស្រឡាញ់អ្នក។ " * 20
+        updates = list(self.studio["generate_audio"](script, "Sokha", "Natural", "", None, 2, 4))
+        self.assertGreater(len(calls), 1)
+        for call, chunk in zip(calls, self.studio["split_vox_text"](script)):
+            self.assertEqual(call["text"], chunk)
+            self.assertEqual(call["prompt_text"], "សួស្តី។ ")
+            self.assertEqual(call["prompt_wav_path"], saved["reference"])
+            self.assertEqual(call["reference_wav_path"], saved["reference"])
+        self.assertIn("Matched the saved recording", updates[-1][2])
+
+    def test_transcript_voice_falls_back_to_style_for_tone_markers_and_uploads(self):
+        source = Path("reference.wav")
+        self.studio["sf"].write(source, np.ones(1600) * 0.1, 16000)
+        self.studio["add_permanent_voice"]("Sokha", "Real speaker", str(source), "Khmer", transcript="សួស្តី។")
+        calls = []
+        self.model.generate = lambda **kwargs: calls.append(kwargs) or np.ones(1600) * 0.1
+        list(self.studio["generate_audio"]("[tone=warm]សួស្តី។", "Sokha", "Natural", "", None, 2, 4))
+        list(self.studio["generate_audio"]("សួស្តី។", "Sokha", "Natural", "", str(source), 2, 4))
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertNotIn("prompt_text", call)
+            self.assertTrue(call["text"].startswith("("))
+
+    def test_saved_generated_take_keeps_transcript_only_for_one_plain_section(self):
+        key = self.studio["FULL_MODEL"]
+        take = list(self.studio["generate_named_take"](*self.args))[-1][3]
+        self.assertEqual(take["transcript"], self.args[0])
+        self.studio["save_generated_voice"]("Dara", take, key)
+        self.assertEqual(self.studio["load_saved_voices"]()["Dara"]["transcript"], self.args[0])
+        long_take = list(self.studio["generate_named_take"](
+            "សួស្តីអ្នកទាំងអស់គ្នា។ " * 20, *self.args[1:],
+        ))[-1][3]
+        self.assertNotIn("transcript", long_take)
+        self.studio["save_generated_voice"]("Rithy", long_take, key)
+        self.assertNotIn("transcript", self.studio["load_saved_voices"]()["Rithy"])
+
+    def test_long_script_sections_are_loudness_matched(self):
+        levels = iter([0.1, 0.2, 0.05] + [0.1] * 20)
+        self.model.generate = lambda **kwargs: np.ones(1600, dtype=np.float32) * next(levels)
+        source = Path("reference.wav")
+        self.studio["sf"].write(source, np.ones(1600) * 0.1, 16000)
+        updates = list(self.studio["generate_audio"](
+            "ខ្ញុំស្រឡាញ់អ្នក។ " * 30, "Khmer Male - Young", "Natural", "", str(source), 2, 4,
+        ))
+        audio, _ = self.studio["sf"].read(updates[-1][0])
+        speech = audio[np.abs(audio) > 1e-6]
+        middle = [audio[800], audio[1600 + 4000 + 800], audio[2 * (1600 + 4000) + 800]]
+        self.assertTrue(np.allclose(middle, 0.1, atol=1e-3), middle)
+        self.assertLess(float(np.max(np.abs(speech))), 0.991)
+        self.assertLess(abs(audio[0]), 1e-6)  # Section edges fade in.
+
+    def test_voice_with_missing_recording_is_not_offered(self):
+        source = Path("reference.wav")
+        self.studio["sf"].write(source, np.zeros(1600), 16000)
+        self.studio["add_permanent_voice"]("Gone", "Removed later", str(source), "Khmer")
+        Path(self.studio["VOICES"]["Gone"]["reference"]).unlink()
+        self.assertNotIn("Gone", self.studio["voices_for_model"](self.studio["FULL_MODEL"]))
+
     def test_generated_voice_retains_original_language_after_model_switch(self):
         take = list(self.studio["generate_named_take"](*self.args))[-1][3]
         self.studio["save_generated_voice"]("Sophea", take, self.studio["ENGLISH_MODEL"])
@@ -194,8 +326,10 @@ class StudioTests(unittest.TestCase):
         self.assertNotIn("Sophea", self.studio["voices_for_model"](self.studio["ENGLISH_MODEL"]))
 
     def test_cannot_save_missing_generated_take_or_replace_named_speaker(self):
-        with self.assertRaises(gr.Error):
-            self.studio["save_generated_voice"]("Dara", None, self.studio["FULL_MODEL"])
+        missing = self.studio["save_generated_voice"]("Dara", None, self.studio["FULL_MODEL"])
+        self.assertIn("No sample to save", missing[2])
+        self.assertNotIn("value", missing[0])
+        self.assertNotIn("value", missing[-1])
         take = list(self.studio["generate_named_take"](*self.args))[-1][3]
         self.studio["save_generated_voice"]("Dara", take, self.studio["FULL_MODEL"])
         with self.assertRaises(gr.Error):

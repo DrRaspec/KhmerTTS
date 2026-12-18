@@ -10,11 +10,23 @@ import torch
 from studio.speech_models import (
     FULL_MODEL, LITE_MODEL, ENGLISH_MODEL, ENGLISH_LITE_MODEL, LiteSpeechModel,
     GenerationCancelled, GenerationTask, SpeechModelManager,
-    cancellation_hooks, generation_executor, split_lite_text, split_vox_text,
+    cancellation_hooks, generation_executor, split_lite_text, split_sentences, split_vox_text,
 )
 
 
 class SpeechModelTests(unittest.TestCase):
+    def test_vox_chunking_keeps_abbreviations_with_following_word(self):
+        text = "Dr. Smith paid $3.50 at 5 p.m. today. " * 6
+        chunks = split_vox_text(text)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(not chunk.endswith(("Dr.", "p.m.")) for chunk in chunks[:-1]), chunks)
+        self.assertEqual("".join(text.split()), "".join("".join(chunks).split()))
+
+    def test_vox_chunking_treats_khmer_section_mark_as_sentence_end(self):
+        text = "ខ្ញុំទៅផ្សារ។ " * 8 + "ចប់៕ " + "គាត់មកផ្ទះ។ " * 8
+        self.assertIn("ចប់៕", [piece.strip() for piece in split_sentences(text)])
+        self.assertTrue(all(len(chunk) <= 180 for chunk in split_vox_text(text)))
+
     def test_vox_chunking_preserves_mixed_script_and_short_input(self):
         short = "ខ្ញុំស្រឡាញ់អ្នក។ សូមស្រឡាញ់ខ្ញុំវិញផង។"
         self.assertEqual(split_vox_text(short), [short])

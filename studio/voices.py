@@ -16,7 +16,7 @@ from .speech_models import FULL_MODEL, VOX_MODELS, model_language
 
 
 RETIRED_KHMER_VOICES = {
-    "Khmer - Plain text",
+    "Khmer - Plain text", "Khmer Male - Soft",
     "Khmer Male - Playful", "Khmer Female - Playful", "Khmer Funny - Cartoon",
     "Khmer Funny - Cheeky Uncle", "Khmer Funny - Dramatic Auntie",
 }
@@ -44,18 +44,6 @@ DEFAULT_VOICES = {
             "low pitch, "
             "clear Khmer pronunciation, "
             "strong and confident voice"
-        ),
-        "permanent": False,
-    },
-
-    "Khmer Male - Soft": {
-        "reference": None,
-        "description": (
-            "Native Khmer speaker, "
-            "young Cambodian male, "
-            "soft warm voice, "
-            "relaxed natural tone, "
-            "clear Khmer pronunciation"
         ),
         "permanent": False,
     },
@@ -90,6 +78,22 @@ for name, description in {
     "English Male - Deep": "Native English male speaker, deep mature voice, confident narration",
     "English Female - Bright": "Native English female speaker, bright friendly voice, clear pronunciation",
     "English Female - Calm": "Native English female speaker, soft calm voice, relaxed delivery",
+    "English Male - American Friendly": (
+        "Native English male speaker, American accent, young adult, "
+        "warm approachable voice, medium pitch, clear natural pronunciation"
+    ),
+    "English Male - British Narrator": (
+        "Native English male speaker, British accent, mature adult, "
+        "rich medium-low voice, clear precise pronunciation"
+    ),
+    "English Female - American Conversational": (
+        "Native English female speaker, American accent, young adult, "
+        "warm expressive voice, medium pitch, clear natural pronunciation"
+    ),
+    "English Female - British Soft": (
+        "Native English female speaker, British accent, adult, "
+        "soft gentle voice, smooth tone, clear precise pronunciation"
+    ),
 }.items():
     DEFAULT_VOICES[name] = {
         "reference": None, "description": description, "permanent": False, "language": "English",
@@ -214,7 +218,12 @@ def voices_for_model(key):
     language = model_language(key)
     if key not in VOX_MODELS:
         return [f"MMS {language} (built-in)"]
-    names = [name for name, voice in VOICES.items() if voice.get("language", "Khmer") == language]
+    names = [
+        name for name, voice in VOICES.items()
+        if voice.get("language", "Khmer") == language
+        # Hide saved voices whose recording was moved or deleted.
+        and (not voice.get("reference") or Path(voice["reference"]).exists())
+    ]
     return sorted(names, key=lambda name: not bool(VOICES[name].get("reference")))
 
 
@@ -251,6 +260,16 @@ def get_voice_reference(
     return str(path)
 
 
+def get_voice_transcript(selected_voice, temporary_reference):
+    """Exact words of a saved reference, enabling VoxCPM continuation mode."""
+    if temporary_reference:
+        return ""
+    voice = VOICES.get(selected_voice) or {}
+    if not voice.get("reference"):
+        return ""
+    return (voice.get("transcript") or "").strip()
+
+
 def build_voice_prompt(
     selected_voice,
     selected_style,
@@ -275,6 +294,12 @@ def build_voice_prompt(
         selected_style,
         STYLES["Natural"],
     )
+    if voice.get("language", "Khmer") == "Khmer" and selected_style == "Natural":
+        style_description = (
+            "relaxed conversational delivery, comfortable starting pitch, "
+            "gentle sentence-level rises and falls, subtle emphasis on key words, "
+            "smooth phrase endings, unhurried pace and natural pauses"
+        )
     if voice.get("language", "Khmer") == "Khmer" and selected_style in ("Playful", "Comedy", "Cartoon"):
         raise gr.Error("This experimental Khmer style was removed. Choose Natural.")
     if voice.get("language") == "English" and selected_style == "News":
@@ -313,6 +338,7 @@ def voice_dropdown(model_key, selected_name=None, language=None):
         choices=choices,
         value=selected_name if can_select_saved else choices[0],
         interactive=model_key in VOX_MODELS,
+        filterable=False,
     )
 
 
@@ -322,6 +348,7 @@ def add_permanent_voice(
     audio_file,
     language="Khmer",
     model_key=FULL_MODEL,
+    transcript="",
 ):
     if language not in SCRIPT_SAMPLES:
         raise gr.Error("Choose Khmer or English for this voice.")
@@ -345,6 +372,9 @@ def add_permanent_voice(
         "permanent": True,
         "language": language,
     }
+    transcript = (transcript or "").strip()
+    if transcript:
+        voice_data["transcript"] = transcript
     saved_voices = load_saved_voices()
     saved_voices[voice_name] = voice_data
 
@@ -368,16 +398,24 @@ def add_permanent_voice(
         "",
         "",
         None,
-        f"Saved **{voice_name}**. Select it in Create with a {language} VoxCPM2 model.",
+        f"Saved **{voice_name}**. Select it in Create with a {language} VoxCPM2 model."
+        + (" The transcript lets it match this recording's delivery." if transcript else ""),
+        "",
     )
 
 
 def save_generated_voice(name, take, model_key):
     if not take or not take.get("path"):
-        raise gr.Error("Generate and listen to an audio sample first.")
+        return (
+            gr.update(), gr.update(),
+            "**No sample to save yet.** Choose a saved speaker for your script, "
+            "or generate a short sample before saving a new speaker.",
+            gr.update(),
+        )
     # Keep the reference short even when the completed script is long.
     with sf.SoundFile(take["path"]) as recording:
         rate = recording.samplerate
+        complete = recording.frames <= rate * 20
         audio = recording.read(frames=rate * 20, dtype="float32")
     if not len(audio) or not np.isfinite(audio).all():
         raise gr.Error("This sample has no usable audio. Generate another sample.")
@@ -387,6 +425,8 @@ def save_generated_voice(name, take, model_key):
         saved = add_permanent_voice(
             name, "Reusable speaker from a selected audio sample", str(reference),
             take["language"], model_key,
+            # A truncated clip no longer matches the full script's words.
+            transcript=take.get("transcript", "") if complete else "",
         )
     # Clear a temporary override so the next generation uses the named voice.
     return saved[0], "", saved[4], None

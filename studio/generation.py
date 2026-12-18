@@ -3,9 +3,11 @@
 import hashlib
 import json
 import re
+import tempfile
 import time
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextvars import copy_context
+from pathlib import Path
 from uuid import uuid4
 
 import gradio as gr
@@ -15,12 +17,13 @@ import torch
 
 from .config import HARDWARE, RUNTIME_DEVICE, STEP_RECOMMENDATION, ESTIMATES, OUTPUT_DIR
 from .generation_estimates import estimate_value
+from .script_controls import parse_script
 from .speech_models import (
     FULL_MODEL, VOX_MODELS, VOX_CHUNK_CHARS, GenerationCancelled,
     SpeechModelManager, generation_executor, model_language, split_vox_text,
 )
 from .voices import (
-    VOICES, SCRIPT_SAMPLES, build_voice_prompt, get_voice_reference,
+    VOICES, SCRIPT_SAMPLES, build_voice_prompt, get_voice_reference, get_voice_transcript,
     safe_filename, styles_for_model, voices_for_model,
 )
 
@@ -38,7 +41,24 @@ def prepare_waveform(wav):
     return wav
 
 
-def generation_worker(task, text, options):
+def match_section(audio, target_rms, sample_rate):
+    """Even out loudness between separately generated sections and avoid edge clicks."""
+    audio = audio.astype(np.float32, copy=True)
+    rms = float(np.sqrt(np.mean(audio ** 2)))
+    if target_rms and rms > 1e-5:
+        audio *= float(np.clip(target_rms / rms, 0.5, 2.0))
+    peak = float(np.max(np.abs(audio)))
+    if peak > 0.99:
+        audio *= 0.99 / peak
+    fade = min(len(audio) // 2, round(sample_rate * 0.01))
+    if fade:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        audio[:fade] *= ramp
+        audio[-fade:] *= ramp[::-1]
+    return audio
+
+
+def generation_worker(task, text, options, lock_voice=False):
     engine = MODEL_MANAGER.load(task)
     task.check()
     task.phase = "Creating your audio"
@@ -47,17 +67,38 @@ def generation_worker(task, text, options):
     if isinstance(text, list):
         print(f"Creating {len(text)} short sections")
         sections = []
-        for index, section in enumerate(text):
-            task.check()
-            task.phase = f"Creating section {index + 1} of {len(text)}"
-            print(f"Section {index + 1}/{len(text)}")
-            audio = prepare_waveform(engine.generate(section, options, task))
-            task.check()
-            if audio.size == 0:
-                raise ValueError(f"Section {index + 1} produced no audio.")
-            if sections:
-                sections.append(np.zeros(round(engine.sample_rate * 0.25), dtype=np.float32))
-            sections.append(audio)
+        previous_speech = False
+        locked_reference = None
+        target_rms = None
+        try:
+            for index, section in enumerate(text):
+                task.check()
+                task.phase = f"Creating section {index + 1} of {len(text)}"
+                print(f"Section {index + 1}/{len(text)}")
+                if isinstance(section, (float, int)):
+                    sections.append(np.zeros(round(engine.sample_rate * section), dtype=np.float32))
+                    previous_speech = False
+                    continue
+                audio = prepare_waveform(engine.generate(section, options, task))
+                task.check()
+                if audio.size == 0:
+                    raise ValueError(f"Section {index + 1} produced no audio.")
+                if lock_voice and locked_reference is None:
+                    # A designed voice is resampled on every call; clone the first
+                    # section so later sections keep the same speaker.
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+                        locked_reference = handle.name
+                    sf.write(locked_reference, audio, engine.sample_rate)
+                    options = {**options, "reference_wav_path": locked_reference}
+                if target_rms is None:
+                    target_rms = float(np.sqrt(np.mean(audio.astype(np.float32) ** 2)))
+                if previous_speech:
+                    sections.append(np.zeros(round(engine.sample_rate * 0.25), dtype=np.float32))
+                sections.append(match_section(audio, target_rms, engine.sample_rate))
+                previous_speech = True
+        finally:
+            if locked_reference:
+                Path(locked_reference).unlink(missing_ok=True)
         wav = np.concatenate(sections)
     else:
         wav = engine.generate(text, options, task)
@@ -102,7 +143,7 @@ def switch_model(key, script=None):
             choices=voices, value=voices[0], interactive=full,
             info=None,
         ),
-        gr.update(choices=styles_for_model(key), value="Natural", interactive=full),
+        gr.update(choices=styles_for_model(key), value="Calm" if language == "English" else "Natural", interactive=full),
         gr.update(interactive=full), gr.update(interactive=full),
         gr.update(interactive=full), gr.update(interactive=full),
         gr.update(interactive=full), gr.update(interactive=full),
@@ -111,7 +152,7 @@ def switch_model(key, script=None):
     )
 
 
-def estimate_signature(model_key, steps, voice, style, custom_style, reference):
+def estimate_signature(model_key, steps, voice, style, custom_style, reference, continuation=False):
     full = model_key in VOX_MODELS
     signature = {
         "hardware": HARDWARE, "torch": str(torch.__version__), "model": model_key,
@@ -120,13 +161,18 @@ def estimate_signature(model_key, steps, voice, style, custom_style, reference):
         "custom_style": custom_style if full else None,
         "reference": str(reference) if full and reference else None,
         "chunk_chars": VOX_CHUNK_CHARS if full else None,
+        "script_controls": 1 if full else None,
     }
+    if full and continuation:
+        # Added only when used so existing timing history stays valid.
+        signature["continuation"] = True
     return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
 def preview_estimate(text, voice, style, custom_style, reference, steps, model_key):
+    continuation = bool(get_voice_transcript(voice, reference))
     reference = reference or VOICES.get(voice, {}).get("reference")
-    key = estimate_signature(model_key, steps, voice, style, custom_style, reference)
+    key = estimate_signature(model_key, steps, voice, style, custom_style, reference, continuation)
     count = len(re.sub(r"\s", "", text or ""))
     return f"Estimate: **{estimate_value(ESTIMATES.estimate(key, count))}**"
 
@@ -154,28 +200,67 @@ def generate_audio(
         reference_path = None
         generation_text = text
         options = {}
+        lock_voice = False
+        continuation = False
+        controlled = "[" in text or "]" in text
+        plan = None
+        if controlled:
+            try:
+                if not full:
+                    raise ValueError("Script controls require VoxCPM2. Select the Khmer or English VoxCPM2 model.")
+                plan = parse_script(text)
+            except ValueError as error:
+                yield None, None, f"**Check your script controls:** {error}"
+                return
         if full:
             if not selected_voice:
                 raise gr.Error("Please choose a speaker.")
             reference_path = get_voice_reference(selected_voice, temporary_reference)
+            chunks = [item["text"] for item in plan if isinstance(item, dict)] if plan else split_vox_text(text)
+            lock_voice = len(chunks) > 1 and not reference_path
             voice_prompt = build_voice_prompt(
                 selected_voice, selected_style, custom_style, has_reference=bool(reference_path),
             )
-            chunks = split_vox_text(text)
-            prompted_chunks = [f"({voice_prompt}) {chunk}" for chunk in chunks]
-            generation_text = prompted_chunks[0] if len(prompted_chunks) == 1 else prompted_chunks
+            # After the first section is cloned, only delivery is described.
+            locked_prompt = build_voice_prompt(
+                selected_voice, selected_style, custom_style, has_reference=True,
+            ) if lock_voice else voice_prompt
+            items = plan or [{"text": chunk, "direction": ""} for chunk in chunks]
+            transcript = get_voice_transcript(selected_voice, temporary_reference)
+            # VoxCPM prepends prompt_text to the target text, so a "(style)"
+            # prefix would land mid-sentence; tone/pitch markers need style mode.
+            continuation = bool(transcript) and not any(
+                isinstance(item, dict) and item["direction"] for item in items
+            )
+            generation_text = []
+            prompt = voice_prompt
+            for item in items:
+                if not isinstance(item, dict):
+                    generation_text.append(item)
+                elif continuation:
+                    generation_text.append(item["text"])
+                else:
+                    direction = f", {item['direction']}" if item["direction"] else ""
+                    generation_text.append(f"({prompt}{direction}) {item['text']}")
+                    prompt = locked_prompt
+            if len(generation_text) == 1:
+                generation_text = generation_text[0]
             options = {
                 "cfg_value": float(cfg_value), "inference_timesteps": int(inference_steps),
                 "normalize": False, "retry_badcase": False,
             }
             if reference_path:
                 options["reference_wav_path"] = reference_path
+            if continuation:
+                options["prompt_wav_path"] = reference_path
+                options["prompt_text"] = transcript + " "
             if int(inference_steps) > STEP_RECOMMENDATION["range_max"]:
                 gr.Info("This step setting exceeds the suggested range and may take longer.")
 
         started = time.perf_counter()
         estimate_key = estimate_signature(
             model_key, inference_steps, selected_voice, selected_style, custom_style, reference_path,
+            continuation,
         )
         character_count = len(re.sub(r"\s", "", text))
         estimate = ESTIMATES.estimate(estimate_key, character_count)
@@ -184,13 +269,16 @@ def generate_audio(
             print(
                 f"Voice: {selected_voice} | Style: {selected_style} | "
                 f"CFG: {float(cfg_value):g} | Steps: {int(inference_steps)} | "
-                f"Reference: {'yes' if reference_path else 'none'}"
+                f"Reference: {'yes' if reference_path else 'none'} | "
+                f"Mode: {'continuation (transcript)' if continuation else 'style prompt'}"
             )
         try:
             progress(None, desc="Loading model / creating audio")
             with generation_executor(task) as executor:
                 context = copy_context()
-                future = executor.submit(context.run, generation_worker, task, generation_text, options)
+                future = executor.submit(
+                    context.run, generation_worker, task, generation_text, options, lock_voice,
+                )
                 while True:
                     elapsed = time.perf_counter() - started
                     minutes, seconds = divmod(int(elapsed), 60)
@@ -265,6 +353,11 @@ def generate_audio(
         yield str(output_path), str(output_path), (
             f"### Your audio is ready\n\n"
             f"**Audio:** {audio_seconds:.1f}s · **Generation:** {generation_seconds:.1f}s"
+            + (
+                "\n\nMatched the saved recording's delivery. Style and Extra direction "
+                "are not applied in this mode; add `[tone=…]` to use them."
+                if continuation else ""
+            )
         )
     finally:
         # The executor has joined before this point. Switching cannot race a worker.
@@ -281,4 +374,8 @@ def generate_named_take(
         cfg_value, inference_steps, model_key, request, progress,
     ):
         take = {"path": audio, "language": model_language(model_key)} if audio else None
+        # One plain section is spoken verbatim, so its text can be saved as the
+        # reference transcript.
+        if take and model_key in VOX_MODELS and "[" not in text and len(split_vox_text(text)) == 1:
+            take["transcript"] = text.strip()
         yield audio, download, status, take

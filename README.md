@@ -19,10 +19,15 @@ The app lets you:
 
 ## Studio interface and live progress
 
+For tone instructions, punctuation, and script markers such as `[pause=0.7]`
+and `[tone=curious]`, see [VOICE_TONE.md](VOICE_TONE.md).
+
 ### Keep a named speaker across generations
 
 Design presets such as **Khmer Male - Young** describe a voice type, so the
-speaker can change each time. To reuse a particular speaker:
+speaker can change between generations. Within one long script, the app clones
+the first section and reuses it for every later section, so the voice does not
+switch mid-script. To reuse a particular speaker across scripts:
 
 1. Generate a short sample and listen to it.
 2. Below the audio preview, open **Keep this speaker**.
@@ -36,6 +41,14 @@ presets and remain available after restarting. Each section of a long script
 uses the same recording. This improves speaker consistency; it does not
 guarantee identical delivery. You can also upload or record a specific person's
 voice in **Voices**, give it a human name, and save it there.
+
+**Transcript (optional).** In **Voices**, enter the exact words spoken in the
+recording. VoxCPM2 then continues from that recording (continuation mode), which
+matches the voice and its natural delivery most closely. In this mode Style and
+Extra direction are not applied; a script with `[tone=…]` or `[pitch=…]` uses
+style mode instead. Speakers saved from a one-sentence sample store the
+sentence automatically. For existing voices, add a `"transcript"` field in
+`voices.json`. A wrong transcript can cause mispronunciation or repeated words.
 
 The studio has three tabs:
 
@@ -84,14 +97,16 @@ Choose a model in **Settings → Speech model**, then press **Apply model**:
 |---|---|---|
 | VoxCPM2 | Voice design, speaking styles, reference cloning | Large 2B model; heavy on 16 GB Macs |
 | MMS Khmer | One built-in Khmer speaker | Small 36.3M model, runs on CPU; noncommercial only |
-| VoxCPM2 English | Four English voice presets, styles, reference cloning | Same cached weights; fresh instance when switching language |
+| VoxCPM2 English | Eight English voice presets, styles, reference cloning | Same cached weights; fresh instance when switching language |
 | MMS English | One built-in English speaker | Small 36.3M model, runs on CPU; noncommercial only |
 
 For English, open **Settings**, select **VoxCPM2 English** or **MMS English**,
 and click **Apply model**. The Create tab updates the voice choices and script
 placeholder. The starter sample changes to English; scripts you have edited
 are preserved. VoxCPM2 English includes warm/deep male and bright/calm female
-voice design presets. These are descriptive presets, not separate trained
+voice design presets, plus American Friendly and British Narrator male voices
+and American Conversational and British Soft female voices.
+These are descriptive presets, not separate trained
 speaker checkpoints. Use a reference recording for a consistent speaker.
 
 When saving a reusable voice in **Voices**, choose its **Language**. Existing
@@ -107,13 +122,19 @@ speech generation and voice design; its English mode needs no separate download.
 
 ### Khmer pronunciation troubleshooting
 
+Khmer **Natural** delivery now requests a comfortable starting pitch, gentle
+sentence-level rises and falls, subtle emphasis, smooth phrase endings, and an
+unhurried pace. Use a saved Khmer voice to retain a speaker. This is delivery
+guidance, not a measured correction of generated pitch; listen to a short sample
+to check the opening and pronunciation before generating a full script.
+
 The Khmer comedy/cartoon presets and their gentler Playful replacements were
 removed after reports of unintelligible output. **Playful**, **Comedy**, and
 **Cartoon** styles are hidden in Khmer mode.
 
 The plain-text workaround was also removed. The default is restored to
 **Khmer Male - Young** with **Natural** style. The original Khmer voice
-descriptions, style descriptions, parenthesized prompt format, and generation
+descriptions, parenthesized prompt format, and generation
 options are restored. Stale requests using removed experimental presets are
 rejected, rather than silently changing the generation prompt. Switching
 between Khmer and English unloads the previous model so inference state is

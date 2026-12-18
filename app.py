@@ -1,9 +1,7 @@
 """Launch the Khmer and English voice studio."""
 
-import gradio as gr
-
 from studio.config import HARDWARE, RUNTIME_DEVICE
-from studio.ui import STUDIO_CSS, build_app
+from studio.ui import STUDIO_CSS, STUDIO_THEME, build_app
 
 
 def main():
@@ -16,7 +14,7 @@ def main():
         server_port=7860,
         inbrowser=True,
         max_file_size="100mb",
-        theme=gr.themes.Soft(primary_hue="teal", neutral_hue="slate"),
+        theme=STUDIO_THEME,
         css=STUDIO_CSS,
     )
 

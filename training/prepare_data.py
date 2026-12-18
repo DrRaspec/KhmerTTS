@@ -1,4 +1,4 @@
-"""Download a bounded Khmer pilot set; keep speaker identities and provenance.
+"""Download bounded Khmer and English pilot sets; keep speaker identities and provenance.
 
 Run from the project root. This prepares data; it does not start training.
 """
@@ -37,6 +37,12 @@ class Source:
     config: str = "default"
     split: str = "train"
     evaluation_only: bool = False
+    speaker_field: str = "speaker_id"
+    speaker: str | None = None
+    offset: int = 0
+    script: str = r"[\u1780-\u17ff]"
+    language: str = "Khmer"
+    gender: str | None = None  # As documented by the dataset; None if not stated.
 
 
 SOURCES = {
@@ -54,6 +60,36 @@ SOURCES = {
         split="validation", evaluation_only=True,
     ),
 }
+
+HIFI_ATTRIBUTION = (
+    "NVIDIA, Hi-Fi Multi-Speaker English TTS (Bakhturina et al., 2021), "
+    "LibriVox public-domain audiobooks; Hugging Face mirror by MikhailT"
+)
+# Reader, gender (paper Table 2), split, first dev row; each reader has 50 dev rows.
+HIFI_READERS = [
+    ("92", "Female", "dev", 100), ("6097", "Male", "dev", 0), ("9017", "Male", "dev", 50),
+    ("11614", "Female", "dev.other", 0), ("11697", "Female", "dev.other", 50),
+    ("12787", "Female", "dev.other", 100), ("6670", "Male", "dev.other", 150),
+    ("6671", "Male", "dev.other", 200), ("8051", "Female", "dev.other", 250),
+    ("9136", "Female", "dev.other", 300),
+]
+for reader, gender, split, offset in HIFI_READERS:
+    SOURCES[f"hifitts_{reader}"] = Source(
+        "MikhailT/hifi-tts", "text_normalized", "CC-BY-4.0", HIFI_ATTRIBUTION,
+        config="clean" if split == "dev" else "all", split=split,
+        speaker_field="speaker", speaker=reader, offset=offset,
+        script=r"[A-Za-z]", language="English", gender=gender,
+    )
+# OpenSLR 42 speakers after 0308 (the "openslr42" source); first row of each.
+for speaker, offset in [
+    ("0877", 77), ("0995", 154), ("1161", 252), ("1443", 369), ("1728", 582),
+    ("2499", 672), ("3116", 902), ("3154", 962), ("3444", 1225), ("4119", 1305),
+    ("6438", 1409), ("6444", 1493), ("6753", 1653), ("7548", 2516), ("8029", 2781),
+]:
+    SOURCES[f"openslr42_{speaker}"] = Source(
+        SOURCES["openslr42"].dataset, "transcription", "CC-BY-SA-4.0",
+        SOURCES["openslr42"].attribution, speaker=speaker, offset=offset,
+    )
 
 
 def get_response(session, url, **kwargs):
@@ -142,18 +178,18 @@ def prepare_source(session, label, root, count, speaker=None):
     # Fetch only one small preview page: never load the complete parquet dataset.
     preview = get_response(session, DATASET_ROWS_URL, params={
         "dataset": spec.dataset, "config": spec.config, "split": spec.split,
-        "offset": 0, "length": min(100, count * 3),
+        "offset": spec.offset, "length": min(100, count * 3),
     }).json()
     accepted, provenance = [], []
-    chosen_speaker = speaker
+    chosen_speaker = speaker or spec.speaker
     for item in preview["rows"]:
         row = item["row"]
         if item.get("truncated_cells"):
             continue
         text = row.get(spec.text_field, "").strip()
-        if not text or not re.search(r"[\u1780-\u17ff]", text):
+        if not text or not re.search(spec.script, text):
             continue
-        identity = str(row.get("speaker_id", "unknown"))
+        identity = str(row.get(spec.speaker_field, "unknown"))
         if not spec.evaluation_only:
             if chosen_speaker is None:
                 chosen_speaker = identity
@@ -204,6 +240,8 @@ def prepare_source(session, label, root, count, speaker=None):
         partitions = {"train": len(train), "validation": len(validation)}
     report = {
         "dataset": spec.dataset, "speaker_id": chosen_speaker,
+        "language": spec.language, "gender": spec.gender,
+        "attribution": spec.attribution,
         "clips": len(accepted), "seconds": round(sum(r["duration"] for r in accepted), 2),
         "partitions": partitions, "license": spec.license,
         "listening_review": "pending", "purpose": "pilot, not a production training corpus",

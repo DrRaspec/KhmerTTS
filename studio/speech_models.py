@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 
-FULL_MODEL = "VoxCPM2 · Voice design & cloning"
+FULL_MODEL = "VoxCPM2 Khmer · Voice design & cloning"
 ENGLISH_MODEL = "VoxCPM2 English · Voice design & cloning"
 LITE_MODEL = "MMS Khmer · Lightweight (noncommercial)"
 ENGLISH_LITE_MODEL = "MMS English · Lightweight (noncommercial)"
@@ -26,6 +26,23 @@ LITE_CHECKPOINTS = {
 }
 MODEL_CHOICES = [FULL_MODEL, LITE_MODEL, ENGLISH_MODEL, ENGLISH_LITE_MODEL]
 VOX_CHUNK_CHARS = 180
+# A period after these words does not end a sentence, e.g. "Dr. Smith".
+ABBREVIATIONS = {
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "no", "fig",
+    "e.g", "i.e", "a.m", "p.m", "u.s", "u.k", "inc", "ltd", "co", "mt",
+}
+
+
+def split_sentences(paragraph):
+    pieces = re.split(r"(?<=[។៕!?])|(?<=\.)(?=\s|$)", paragraph)
+    sentences = []
+    for piece in pieces:
+        last_word = re.search(r"(?:^|\s)([A-Za-z.]+)\.$", sentences[-1].strip()) if sentences else None
+        if last_word and last_word.group(1).lower() in ABBREVIATIONS:
+            sentences[-1] += piece
+        else:
+            sentences.append(piece)
+    return sentences
 
 
 def split_vox_text(text, max_chars=VOX_CHUNK_CHARS):
@@ -38,7 +55,7 @@ def split_vox_text(text, max_chars=VOX_CHUNK_CHARS):
     chunks = []
     for paragraph in re.split(r"\n+", text):
         pending = ""
-        for sentence in re.split(r"(?<=[។!?])|(?<=\.)(?=\s|$)", paragraph):
+        for sentence in split_sentences(paragraph):
             sentence = sentence.strip()
             if not sentence:
                 continue
